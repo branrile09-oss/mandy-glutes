@@ -1,3 +1,82 @@
+> [!NOTE]
+> ## richard glutes' fork of Mandy
+> This is a fork of [Mandy](https://github.com/ProjectLeonida/mandy) (archived v1, `f37c4a87d`). Everything below
+> this note is upstream's README. Build and run it the same way as upstream. The fork adds source only: no game files,
+> saves, NVIDIA SDK files or other binaries. GPL-3.0, like upstream. More detail is in [`FORK.md`](FORK.md).
+>
+> ### Tested on
+> | | |
+> |---|---|
+> | CPU | Intel Core i7-10700KF (8 cores, 3.8 GHz) |
+> | GPU | NVIDIA GeForce RTX 5080, driver 621.24 |
+> | RAM | 32 GB DDR4-2133 |
+> | Storage | NVMe SSD (2 TB) |
+> | OS | Windows 10 Pro 22H2 (build 19045) |
+> | Display | 1920x1080 at 75 Hz, borderless fullscreen |
+> | DLSS | 310.9.16, upscaling model M, frame generation 3x |
+>
+> **Performance with the settings below:** about 18-20 game frames a second in the world, so about 55-60 shown with
+> 3x frame generation (90 cap). Standing still it holds the cap; driving through streaming areas dips. The limit is
+> the CPU (the GPU submit thread), not the graphics card.
+>
+> ### Launch used
+> `d3d12\scripts\play-nvidia.ps1 -Dlss quality -FrameGen 3 -PrecompileMasked` (Series S profile: 720p rendered,
+> DLSS to 1080p), with these switches:
+>
+> | Switch | Value | What it does |
+> |---|---|---|
+> | `LEONIDA_GAME_ACTIONS` | `1` | The F4 menu's game items (god mode, wanted level, time, weather, spawns and this fork's items) |
+> | `LEONIDA_DLSS_PRESET` | `M` | NVIDIA's newer DLSS upscaling model |
+> | `LEONIDA_DLSS_JITTER_SIGN` | `1` | Camera jitter handed to DLSS as VictorEZ does... |
+> | `LEONIDA_DLSS_MV_JITTERED` | `0` | ...with motion vectors marked unjittered: **no camera shake** |
+> | `LEONIDA_FG_LIMIT_FPS` | `90` | Frame cap on frames shown (90 = 30 rendered at 3x) |
+> | `LEONIDA_FG_RESET_STALE` | `0` | No frame-generation resets for presents without a fresh upscale (no flicker) |
+> | `LEONIDA_FRAMEGEN_UNFOCUSED` | `1` | Frame generation keeps running while another window is in front |
+> | `LEONIDA_MASKED_WAIT` | `0` | Masked pipeline twins built in the background: **no 1-2 s freezes** |
+> | `LEONIDA_PIPELINE_WAIT_MS` | `0` | A draw never waits for a new pipeline (it shows a moment later instead of hitching) |
+> | `LEONIDA_PIPELINE_WORKERS` | `3` | Pipeline builds leave cores to the game |
+> | `LEONIDA_BAKE_TEXTURES_MS` | `0` | No texture wait before the decoration bake |
+> | `LEONIDA_SCREEN_WAIT_MS` | `0` | Full-screen passes don't wait for their pipeline |
+> | `LEONIDA_BODY_SHAPES` | on by default | `0` to start without the body-shape mod |
+>
+> ### What this fork adds and fixes
+> **Body-shape mod (F4 > World)**
+> - Breast size, height, width, projection, fullness (upper / lower), cleavage, lift and butt size for women, through
+>   the female skeleton's own bones. On by default.
+> - **Live:** moving a slider changes every woman on screen at once. The shaped bones' per-character track flags are
+>   cleared, so each character reads them from the skeleton every frame instead of a copy made when she spawned.
+> - **From the first load:** the skeleton is shaped as it streams in through DirectStorage, before anyone is built.
+> - **Clothes fit:** the bones tops hang off (between, beside and above the breasts) move with them, so tops follow
+>   bigger breasts instead of clipping.
+> - Exact-values toggle; the 560-bone male skeleton is left alone by default.
+>
+> **More F4 menu items**
+> - Player: invisible, no ragdoll, unlimited stamina, fast run, player size and height, add money to the bank account
+>   ($1k / $10k / $100k).
+> - Weapons: no reload. World: moon gravity, no traffic, no pedestrians, no random police, rebuild characters.
+>
+> **Graphics and smoothness fixes**
+> - Camera shake from DLSS jitter fixed (the two DLSS switches above).
+> - Frame generation actually outputs generated frames, keeps running unfocused, and no longer resets on stale presents.
+> - The 1-2 s freezes from masked pipelines are gone: in testing, freezes over 1 s went from 4 per 10 minutes to none,
+>   and frames over 100 ms from 13.5 to 7.7 a minute.
+> - `leonida warm --masked` precompiles every known pipeline's masked twin.
+>
+> **DLSS 5 (neural rendering)**
+> - An F1 toggle, "DLSS 5 (NEURAL RENDERING)", with a strength setting, switchable while playing. It runs NVIDIA's
+>   neural rendering (NGX feature 18) on the upscaled frame, before frame generation.
+> - **It needs an NVIDIA-signed `nvngx_dlssnr.dll`** in `LEONIDA_DLSS_NR_DIR`. NVIDIA hasn't released one in a public
+>   SDK yet, and the driver refuses modified copies. Without a signed DLL the toggle logs that and switches itself off.
+>
+> **Diagnostics (off unless switched on):** a trace of which game code reads the skeleton's bones
+> (`LEONIDA_BODY_TRACE=1`), a probe of the character morph programs, and a shown-frames log.
+>
+> ### Known issues
+> - Graphics-device-lost crashes about 20-60 minutes into a session were seen with body shapes on. The cause isn't
+>   proven; Mandy also crashes on its own now and then.
+> - Some menu items use game commands that weren't all checked against this build, so a few may do nothing.
+> - The money items use a fixed cap (`LEONIDA_MONEY_MAX`, default 14 000) to stay under the in-game account limit.
+
 <h1 align="center">
   <br>
   <a>
