@@ -141,6 +141,11 @@ enum Command {
         /// (With --these: the process that puts them into the pipeline library.)
         #[arg(long, hide = true)]
         store: bool,
+        /// Each pipeline's twin for draws under the console's sample mask instead (its pixel
+        /// shader translated with the mask), into the driver's cache: in play that twin is
+        /// made on the thread that records its first such draw. Noted in warm-masked-done.txt.
+        #[arg(long)]
+        masked: bool,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -236,7 +241,9 @@ fn main() -> Result<()> {
         }
         Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these, store } => warm::run(jobs, limit, again, used, these, store),
+        Command::Warm { jobs, limit, again, used, these, store, masked } => {
+            warm::run(jobs, limit, again, used, these, store, masked)
+        }
         Command::Run {
             exe,
             unimplemented,

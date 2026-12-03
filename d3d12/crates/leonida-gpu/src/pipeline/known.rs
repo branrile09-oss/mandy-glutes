@@ -318,6 +318,58 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
     }
 }
 
+/// richard glutes': as [`make`], each pipeline's twin for draws under the console's sample
+/// mask ([`masked_twin`]). In play that twin is made on the first draw under a mask, on the thread
+/// that records it, and its build is finished before the draw (`make::masked_for`): a hitch where
+/// the driver's cache does not have it. Some 200 were made in every session of 2026-12-02, most of
+/// them the same ones. A pipeline without a twin (no pixel shader, or none before it) is told as
+/// made without one.
+pub fn make_masked(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
+    let mut places = HashMap::new();
+    walk_shaders(dir, |stage, hash, at, len| {
+        let _ = places.insert(hash, (stage, at, len));
+    });
+    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
+    let wanted: HashSet<usize> = which.iter().copied().collect();
+    let mut entries = HashMap::new();
+    walk_pipelines(dir, |n, bytes| {
+        if wanted.contains(&n) {
+            entries.insert(n, bytes.to_vec());
+        }
+    });
+    let mut read = |hash: &[u8; 32]| {
+        let &(_, at, len) = places.get(hash)?;
+        let mut bytes = vec![0; len as usize];
+        file.seek(SeekFrom::Start(at)).ok()?;
+        file.read_exact(&mut bytes).ok()?;
+        Some(bytes)
+    };
+    for n in which {
+        let Some(entry) = entries.get(n) else { continue };
+        each(*n, None);
+        let began = std::time::Instant::now();
+        let made = parse(entry, &mut read)
+            .and_then(|(shaders, g)| {
+                let g = g?;
+                HostPipeline::new(&masked_twin(&shaders)?, Some(&*g))
+            })
+            .is_some();
+        each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
+    }
+}
+
+/// The shaders of a pipeline's twin for draws under the console's sample mask, as
+/// `super::host_pipeline_masked` makes them: the pixel shader translated with the mask, reading
+/// the position where the vertex or mesh shader before it writes it. `None` without both.
+fn masked_twin(shaders: &[Arc<Shader>]) -> Option<Vec<Arc<Shader>>> {
+    let ps = shaders.iter().position(|s| s.stage == "pixel")?;
+    let before = shaders.iter().find(|s| matches!(s.stage, "vertex" | "mesh"))?;
+    let position_row = leonida_shader::emit::position_row(&before.translated()?.host.dxil);
+    let mut twin = shaders.to_vec();
+    twin[ps] = twin[ps].masked(leonida_shader::emit::PixelMask { position_row });
+    Some(twin)
+}
+
 #[allow(clippy::type_complexity)]
 fn parse(
     entry: &[u8],

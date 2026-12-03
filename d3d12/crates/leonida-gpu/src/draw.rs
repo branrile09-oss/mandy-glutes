@@ -1690,6 +1690,8 @@ impl<T> SweepRanges<T> {
 }
 
 mod heap_sweep;
+#[cfg(windows)]
+mod morph_probe;
 #[cfg(test)]
 mod heap_sweep_tests;
 
@@ -4825,6 +4827,29 @@ impl State {
             }
             return;
         };
+        // richard glutes' body sliders: the skinning programs' breast and butt bones.
+        if crate::body_bones::on() {
+            let table = |slot: usize| match self.compute.get(slot) {
+                Some(Root::Table(a)) => *a,
+                _ => 0,
+            };
+            let (t0, t1) = (table(0), table(1));
+            if t0 != 0
+                && t1 != 0
+                && crate::body_bones::record(
+                    list,
+                    self.pipeline,
+                    || p.stages.first().and_then(|s| crate::pipeline::program_name(&s.shader.container)),
+                    t0,
+                    t1,
+                )
+            {
+                // Our program set its own root signature and pipeline: the dispatch's are set again by `bind`.
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+                self.cache.side_changed(true);
+            }
+        }
         if !p.compute {
             once!("a dispatch with a graphics pipeline");
             return;
@@ -4903,6 +4928,27 @@ impl State {
                 DISPATCH_SIZES[6].fetch_add(1, Ordering::Relaxed);
             }
         }
+        #[cfg(windows)]
+        morph_probe::dispatch(
+            self.pipeline,
+            || p.stages.first().and_then(|s| crate::pipeline::program_name(&s.shader.container)),
+            &self.compute,
+            [x, y, z],
+            match self.compute.first() {
+                Some(Root::Table(t)) => self.heap_of(*t).map_or(0, |h| h.start),
+                _ => 0,
+            },
+            {
+                #[cfg(feature = "diagnostics")]
+                {
+                    &self.user
+                }
+                #[cfg(not(feature = "diagnostics"))]
+                {
+                    &[]
+                }
+            },
+        );
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         self.dispatched(p);

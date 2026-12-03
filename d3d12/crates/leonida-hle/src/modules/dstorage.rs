@@ -51,6 +51,21 @@ const INVALID_DATA: HRESULT = 0x8007_000D_u32 as i32;
 
 type Out = *mut *mut c_void;
 
+/// A look at the bytes of every zlib or raw request once they are in place, before the title sees them (Leonida's
+/// body shapes shape the female skeletons as they load). Set once by the app.
+static STREAMED: OnceLock<fn(&mut [u8])> = OnceLock::new();
+
+/// Sets the look at streamed bytes (`STREAMED`); a second call changes nothing.
+pub fn on_streamed(look: fn(&mut [u8])) {
+    let _ = STREAMED.set(look);
+}
+
+fn streamed(out: &mut [u8]) {
+    if let Some(look) = STREAMED.get() {
+        look(out);
+    }
+}
+
 static FACTORY_OBJECT: Object = Object::new("dstorage factory", &FACTORY_VTABLE);
 
 pub extern "system" fn DStorageGetFactory(iid: *const Guid, out: Out) -> HRESULT {
@@ -1419,7 +1434,12 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        return into_destination(request, size, |out| read_into(request, out).map(|()| size))
+        return into_destination(request, size, |out| {
+            read_into(request, out).map(|()| {
+                streamed(out);
+                size
+            })
+        })
             .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
@@ -1448,7 +1468,13 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         }
         None => {
             let _inflating = leonida_gpu::timeline::span("streaming: inflating");
-            inflate(&source, out).map_err(|hr| fail(hr, "zlib"))
+            inflate(&source, out)
+                .map(|n| {
+                    let len = n.min(out.len());
+                    streamed(&mut out[..len]);
+                    n
+                })
+                .map_err(|hr| fail(hr, "zlib"))
         }
     })?;
     tracing::trace!(

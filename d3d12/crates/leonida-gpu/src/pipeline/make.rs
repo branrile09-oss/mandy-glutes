@@ -386,9 +386,25 @@ pub(crate) fn masked_for<'a>(p: &'a Arc<Pending>, bound: &TargetFormats) -> Opti
     }
     note_use(p);
     if p.made.get().is_none() {
-        p.make();
+        if masked_wait_off() {
+            // richard glutes': made by the pipeline workers; until then the draw takes the
+            // pipeline without the mask (`crate::draw`'s fallback), as with `LEONIDA_PIPELINE_WAIT_MS=0`.
+            start(p, REQUESTED);
+        } else {
+            p.make();
+        }
     }
     p.made.get()?.as_ref()
+}
+
+/// richard glutes': `LEONIDA_MASKED_WAIT=0`: a draw under a sample mask whose masked twin is not
+/// made yet does not wait for it (made on the thread recording the draw, 0.8 to 1.2 s each where the
+/// driver's cache does not have it: the 1.3 and 2.0 s frames of play-1202-213920 were two of them in a
+/// row); it is drawn without the mask meanwhile (every pixel of its quads kept for those frames).
+/// Unset or 1: made on that thread, as before.
+fn masked_wait_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("LEONIDA_MASKED_WAIT").is_ok_and(|v| v.trim() == "0"))
 }
 
 fn note_use(p: &Pending) {

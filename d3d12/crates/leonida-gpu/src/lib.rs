@@ -31,6 +31,8 @@ mod census;
 mod shown;
 #[cfg(windows)]
 mod compose;
+#[cfg(windows)]
+pub mod body_bones;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;

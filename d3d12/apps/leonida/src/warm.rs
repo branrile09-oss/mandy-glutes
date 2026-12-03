@@ -26,10 +26,18 @@ fn folder() -> Result<PathBuf> {
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
 }
 
-pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>, store: bool) -> Result<()> {
+pub fn run(
+    jobs: Option<usize>,
+    limit: Option<usize>,
+    again: bool,
+    used: bool,
+    these: Option<String>,
+    store: bool,
+    masked: bool,
+) -> Result<()> {
     let dir = folder()?;
     if let Some(these) = these {
-        return if store { store_these(&dir, &these) } else { make(&dir, &these) };
+        return if store { store_these(&dir, &these) } else { make(&dir, &these, masked) };
     }
     let began = Instant::now();
     leonida_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
@@ -39,9 +47,13 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let mark = driver_mark(&fingerprint);
     // Those in the pipeline library already are not compiled here: the store loads them under this
     // name, which fills the name's cache in a fraction of the time ([`store_in_library`]).
-    let in_library = library_done(&dir, &fingerprint);
-    let done_file = dir.join("warm-done.txt");
-    let bad_file = dir.join("warm-bad.txt");
+    // richard glutes': the masked twins are not in the library under the title pipeline's key.
+    let in_library = if masked { HashSet::new() } else { library_done(&dir, &fingerprint) };
+    let (done_file, bad_file) = if masked {
+        (dir.join("warm-masked-done.txt"), dir.join("warm-masked-bad.txt"))
+    } else {
+        (dir.join("warm-done.txt"), dir.join("warm-bad.txt"))
+    };
     let keys = known::keys(&dir);
     let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
     let mut done: HashSet<&str> = HashSet::new();
@@ -71,8 +83,9 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
     println!(
-        "{} pipelines known, {} made before ({mark}), {} bad; {} to make, {jobs} processes",
+        "{} pipelines known{}, {} made before ({mark}), {} bad; {} to make, {jobs} processes",
         keys.len(),
+        if masked { " (their twins under the sample mask)" } else { "" },
         done.len(),
         bad.len(),
         all.len()
@@ -91,8 +104,9 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                 while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let mut rest = chunk;
                     while !rest.is_empty() {
-                        let (made, ended) = child(rest, None, |n, ms, there| {
-                            if ms >= SLOW_MS {
+                        let (made, ended) = child(rest, None, masked, |n, ms, there| {
+                            // (The runs read the slow ones back by the title pipeline's key.)
+                            if ms >= SLOW_MS && !masked {
                                 let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
                             }
                             let mut state = lock(&state);
@@ -136,6 +150,11 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         times.last().copied().unwrap_or(0.0),
         times.iter().sum::<f64>() / 1e3
     );
+    if masked {
+        // richard glutes': the twins stay in the driver's cache; the game stores those it draws
+        // with in the library itself.
+        return Ok(());
+    }
     // Leonida: then the pipeline library, where the game looks first. Those made for this translation that
     // are not in it are put there, and those in it this name's driver cache has not seen are loaded from it
     // under this name (with `again`: all of them, its cache was emptied); in the order they were made in.
@@ -246,7 +265,7 @@ fn store_in_library(dir: &Path, fingerprint: &str, mark: &str, keys: &[String], 
         println!("the pipeline library was not written (its list: {e}): the game makes those pipelines itself");
         return;
     }
-    let (_, ended) = child(todo, Some(&listed), |n, _, kept| {
+    let (_, ended) = child(todo, Some(&listed), false, |n, _, kept| {
         if kept {
             there.push(n);
         }
@@ -342,7 +361,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// Has a process make `these`; how many it made, and how it ended if not well.
-fn child(these: &[usize], store: Option<&Path>, mut each: impl FnMut(usize, f64, bool)) -> (usize, Option<String>) {
+fn child(these: &[usize], store: Option<&Path>, masked: bool, mut each: impl FnMut(usize, f64, bool)) -> (usize, Option<String>) {
     // (The store's list is in a file: thousands of numbers do not fit a command line.)
     let list = match store {
         Some(file) => format!("@{}", file.display()),
@@ -353,6 +372,9 @@ fn child(these: &[usize], store: Option<&Path>, mut each: impl FnMut(usize, f64,
         const IDLE_PRIORITY_CLASS: u32 = 0x40;
         let mut command = Command::new(exe);
         command.args(["warm", "--these", &list]);
+        if masked {
+            command.arg("--masked");
+        }
         if store.is_some() {
             command.arg("--store");
         } else {
@@ -404,13 +426,13 @@ fn child(these: &[usize], store: Option<&Path>, mut each: impl FnMut(usize, f64,
     (made, Some(why))
 }
 
-/// What such a process does.
-fn make(dir: &Path, these: &str) -> Result<()> {
+/// What such a process does (`masked`: the pipelines' twins under the sample mask).
+fn make(dir: &Path, these: &str, masked: bool) -> Result<()> {
     let these: Vec<usize> = these.split(',').map(|n| n.parse().context("--these")).collect::<Result<_>>()?;
     let cfg = leonida_core::Config::load()?;
     leonida_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
     let mut out = std::io::stdout();
-    known::make(dir, &these, |n, came| {
+    let tell = |n: usize, came: Option<(f64, bool)>| {
         let told = match came {
             None => writeln!(out, "at {n}"),
             Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
@@ -419,7 +441,12 @@ fn make(dir: &Path, these: &str) -> Result<()> {
             // Whoever asked is gone.
             std::process::exit(1);
         }
-    });
+    };
+    if masked {
+        known::make_masked(dir, &these, tell);
+    } else {
+        known::make(dir, &these, tell);
+    }
     // Without what a run's end does (nothing to save, the host's threads).
     let _ = out.flush();
     std::process::exit(0)

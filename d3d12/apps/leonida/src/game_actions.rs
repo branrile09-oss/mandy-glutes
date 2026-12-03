@@ -23,6 +23,9 @@
 //!
 //! What is done is logged to `%TEMP%\leonida-actions\log.txt` (addresses of the user's run: never committed).
 
+mod body_shape;
+mod body_trace;
+
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
@@ -82,8 +85,16 @@ pub enum Request {
     /// A native by its hash with these argument slots, its first four result slots into the log (for tests: the
     /// arguments are the caller's to get right).
     Native { hash: u64, args: Vec<u64> },
+    /// One of the [`HELD`] items given (on) or taken back (off).
+    Held { index: usize, on: bool },
+    /// So many dollars added to the player's bank balance, its record at `at` ([`bank`]).
+    Money { at: usize, add: i64 },
     /// What the runtime sees of the title, into the log.
     Info,
+    /// Characters made again so they take the female skeletons' current shape ([`body_shape`]): the pedestrians
+    /// around the player cleared and the area filled again; the other story character, when it stands near the
+    /// player, despawned and spawned where it stood; the player's ped made again from its own model.
+    BodyRefresh { peds: bool, companion: bool, player: bool },
 }
 
 /// The title's functions, each at the address its pattern gave.
@@ -118,6 +129,9 @@ static NEVER_WANTED: AtomicBool = AtomicBool::new(false);
 /// death or a switch of character, is not invincible).
 static GOD: AtomicBool = AtomicBool::new(false);
 static GOD_AT: AtomicU64 = AtomicU64::new(0);
+/// The [`HELD`] items as last asked, and the update each was last given to the title at.
+static HELD_ON: [AtomicBool; HELD.len()] = [const { AtomicBool::new(false) }; HELD.len()];
+static HELD_AT: [AtomicU64; HELD.len()] = [const { AtomicU64::new(0) }; HELD.len()];
 /// Whether the natives that give the player's place in the world were found; that place, and the update it was read
 /// at (on the title's thread, every [`WORLD_EVERY`] updates: the menu's thread may not call a native).
 static WORLD_ON: AtomicBool = AtomicBool::new(false);
@@ -206,6 +220,20 @@ const CLEAR_PLAYER_WANTED_LEVEL: u64 = 0x6D73_8559_B1B4_6693;
 /// the world's coordinates SET_ENTITY_COORDS takes: a place read at +0x70 and set through the native was elsewhere
 /// (run d195, the player in the bay far from the deck the numbers were read on).
 const GET_ENTITY_COORDS: u64 = 0x6C66_0BB2_5792_A0F9;
+// Rebuilding characters: `natives-db/native_table_full.json`, the rebuild ones "corroborated", the
+// persistent-character ones "guide" names.
+const CLEAR_AREA: u64 = 0x1588_2A4E_C477_D569;
+const INSTANTLY_FILL_PED_POPULATION: u64 = 0xF06B_837E_B8A6_338C;
+const GET_ENTITY_MODEL: u64 = 0x6DEF_2C9A_2589_560C;
+const SET_PLAYER_MODEL: u64 = 0x895C_EAF9_12BF_C7FF;
+const VI_GET_SECONDARY_PLAYER_PED: u64 = 0xDA47_D31E_9BE2_9968;
+const GET_PERSCHAR_INDEX_FROM_PED_INDEX: u64 = 0xC2AF_EF69_CD5E_1C47;
+const FORCE_DESPAWN_PERSCHAR: u64 = 0x093C_2D78_84DF_B077;
+const FORCE_SPAWN_PERSCHAR: u64 = 0x8866_8B8D_F352_3C56;
+/// How far around the player pedestrians are cleared for a rebuild, in metres.
+const BODY_CLEAR_RADIUS: f32 = 80.0;
+/// How near the other story character must stand to be rebuilt, in metres.
+const BODY_COMPANION_NEAR: f32 = 30.0;
 
 /// The most argument slots a native call passes.
 const NATIVE_SLOTS: usize = 32;
@@ -667,6 +695,26 @@ impl Game {
                 unsafe { call(key) };
                 Ok(format!("vehicle {key:#018x} asked of the title's spawn (+{:#x})", spawn - self.base))
             }
+            Request::Money { at, add } => {
+                if !bank::is_record(self.base, at) {
+                    bank::forget();
+                    return Err("the balance's record moved; asked again it is looked for anew".into());
+                }
+                let now = mem::read_u64(at).ok_or("the balance is not readable")? as i64;
+                let most = bank::most();
+                let to = (now + add).clamp(0, most.max(now));
+                if !mem::write(at, &to.to_le_bytes()) {
+                    return Err("the balance is not writable".into());
+                }
+                Ok(format!("bank balance {now} -> {to} (+{add}, at most {most}; record at {at:#x})"))
+            }
+            Request::Held { index, on } => {
+                let held = HELD.get(index).ok_or("no such item")?;
+                HELD_AT[index].store(frame, Ordering::Relaxed);
+                // SAFETY: forwarded from this function's contract.
+                unsafe { self.held(held, on) }?;
+                Ok(format!("{} {}", held.id, if on { "given" } else { "taken back" }))
+            }
             Request::God(on) => {
                 GOD.store(on, Ordering::Relaxed);
                 GOD_AT.store(frame, Ordering::Relaxed);
@@ -714,7 +762,65 @@ impl Game {
             }
             // SAFETY: forwarded from this function's contract.
             Request::Info => Ok(unsafe { self.info(frame) }),
+            // SAFETY: forwarded from this function's contract.
+            Request::BodyRefresh { peds, companion, player } => unsafe { self.body_refresh(peds, companion, player) },
         }
+    }
+
+    /// [`Request::BodyRefresh`].
+    ///
+    /// # Safety
+    /// On the title's thread, from the deferred call.
+    unsafe fn body_refresh(&self, peds: bool, companion: bool, player: bool) -> Result<String, String> {
+        // SAFETY (all the natives below): forwarded from this function's contract; entity references are two
+        // slots, a vector3 two (x and y, then z), as the other requests here pass them.
+        let me = unsafe { self.native(PLAYER_PED_ID, &[]) }?;
+        if me[0] == 0 {
+            return Err("no player reference".into());
+        }
+        let here = unsafe { self.native(GET_ENTITY_COORDS, &[me[0], me[1], 1]) }?;
+        let place = |out: [u64; 4]| [out[0] as u32, (out[0] >> 32) as u32, out[1] as u32].map(f32::from_bits);
+        let mut done = Vec::new();
+        if peds {
+            unsafe { self.native(CLEAR_AREA, &[here[0], here[1], u64::from(BODY_CLEAR_RADIUS.to_bits()), 0]) }?;
+            unsafe { self.native(INSTANTLY_FILL_PED_POPULATION, &[]) }?;
+            done.push(format!("pedestrians within {BODY_CLEAR_RADIUS} m respawned"));
+        }
+        if companion {
+            let other = unsafe { self.native(VI_GET_SECONDARY_PLAYER_PED, &[]) }?;
+            if other[0] == 0 {
+                done.push("no other story character".into());
+            } else {
+                let there = unsafe { self.native(GET_ENTITY_COORDS, &[other[0], other[1], 1]) }?;
+                let (a, b) = (place(here), place(there));
+                let d = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+                if d > BODY_COMPANION_NEAR {
+                    done.push(format!("the other story character is {d:.0} m away: left alone"));
+                } else {
+                    let character = unsafe { self.native(GET_PERSCHAR_INDEX_FROM_PED_INDEX, &[other[0], other[1]]) }?;
+                    if character[0] == 0 {
+                        done.push("the other story character has no persistent character".into());
+                    } else {
+                        unsafe { self.native(FORCE_DESPAWN_PERSCHAR, &[character[0], character[1]]) }?;
+                        let new = unsafe { self.native(FORCE_SPAWN_PERSCHAR, &[character[0], character[1]]) }?;
+                        if new[0] != 0 {
+                            unsafe { self.native(SET_ENTITY_COORDS, &[new[0], new[1], there[0], there[1], 0, 0, 0, 1, 0]) }?;
+                        }
+                        done.push(format!("the other story character respawned ({:#x} -> {:#x})", other[0], new[0]));
+                    }
+                }
+            }
+        }
+        if player {
+            let model = unsafe { self.native(GET_ENTITY_MODEL, &[me[0], me[1]]) }?[0] & 0xFFFF_FFFF;
+            if model == 0 {
+                done.push("the player's model does not read".into());
+            } else {
+                unsafe { self.native(SET_PLAYER_MODEL, &[0, model, 0]) }?;
+                done.push(format!("the player made again from model {model:#x}"));
+            }
+        }
+        Ok(format!("body shapes rebuild: {}", done.join("; ")))
     }
 
     /// The player's place in the world ([`GET_ENTITY_COORDS`] on PLAYER_PED_ID's reference).
@@ -879,11 +985,57 @@ impl Game {
                 log(&format!("update {frame}: god mode kept up: {why}"));
             }
         }
+        for (index, held) in HELD.iter().enumerate() {
+            if held_due(index, frame) {
+                HELD_AT[index].store(frame, Ordering::Relaxed);
+                // SAFETY: forwarded from this function's contract.
+                if let Err(why) = unsafe { self.held(held, true) } {
+                    // Once: an item that fails is let go, not tried again every frame.
+                    HELD_ON[index].store(false, Ordering::Relaxed);
+                    log(&format!("update {frame}: {} kept up: {why}; turned off", held.id));
+                }
+            }
+        }
         if CLOCK_SYNC.load(Ordering::Relaxed) && self.sites.has(CLOCK_SITES) {
             let (hour, minute, second) = local_time();
             if self.clock().is_some_and(|(h, m, _)| (h, m) != (hour, minute)) {
                 // SAFETY: forwarded from this function's contract.
                 let _ = unsafe { self.perform(&Request::Time { hour, minute, second }, frame) };
+            }
+        }
+        if let Some((size, height)) = player_scale()
+            && let Some(ped) = self.ped()
+            && let Some(m) = mem::read_vec(ped + 0x40, 48)
+        {
+            let f = |i: usize| f32::from_le_bytes(m[i * 4..i * 4 + 4].try_into().unwrap_or([0; 4]));
+            let lengths: Vec<f32> = (0..3).map(|r| (f(r * 4).powi(2) + f(r * 4 + 1).powi(2) + f(r * 4 + 2).powi(2)).sqrt()).collect();
+            let wanted = [size, size, size * height];
+            let mut out = m.clone();
+            let mut sane = true;
+            for r in 0..3 {
+                if !(0.01..100.0).contains(&lengths[r]) {
+                    sane = false;
+                    break;
+                }
+                for c in 0..3 {
+                    let v = f(r * 4 + c) / lengths[r] * wanted[r];
+                    out[(r * 4 + c) * 4..(r * 4 + c) * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            let written = sane && mem::write(ped + 0x40, &out);
+            match SCALE_LOGGED.load(Ordering::Relaxed) {
+                0 => {
+                    SCALE_LOGGED.store(1, Ordering::Relaxed);
+                    log(&format!("update {frame}: player size {size} height {height}: axis lengths were {lengths:.3?}, written {written}"));
+                }
+                1 => {
+                    SCALE_LOGGED.store(2, Ordering::Relaxed);
+                    log(&format!(
+                        "update {frame}: player size: the next update found axis lengths {lengths:.3?} ({})",
+                        if lengths.iter().all(|l| (l - 1.0).abs() < 1.0e-3) { "the title writes the matrix afresh" } else { "kept" }
+                    ));
+                }
+                _ => {}
             }
         }
         let mut warp = WARP.lock().unwrap_or_else(|e| e.into_inner());
@@ -919,6 +1071,22 @@ fn work_waits(frame: u64) -> bool {
         || (frame.is_multiple_of(30) && (NEVER_WANTED.load(Ordering::Relaxed) || CLOCK_SYNC.load(Ordering::Relaxed)))
         || (GOD.load(Ordering::Relaxed) && frame >= GOD_AT.load(Ordering::Relaxed) + GOD_EVERY)
         || (WORLD_ON.load(Ordering::Relaxed) && frame >= WORLD_AT.load(Ordering::Relaxed) + WORLD_EVERY)
+        || (0..HELD.len()).any(|index| held_due(index, frame))
+        || player_scale().is_some()
+}
+
+/// The player's size on screen: the ped's matrix axes scaled every update while not 1. Size scales all
+/// three axes, height the up axis on top of it.
+static PLAYER_SIZE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
+static PLAYER_HEIGHT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
+/// Whether the first scaled update was logged, and what the next one found (for telling whether the title writes
+/// the matrix afresh every update).
+static SCALE_LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn player_scale() -> Option<(f32, f32)> {
+    let size = f32::from_bits(PLAYER_SIZE.load(Ordering::Relaxed));
+    let height = f32::from_bits(PLAYER_HEIGHT.load(Ordering::Relaxed));
+    ((size - 1.0).abs() > 1.0e-3 || (height - 1.0).abs() > 1.0e-3).then_some((size, height))
 }
 
 /// How many of the title's updates apart god mode is given to the player again while it is on.
@@ -974,7 +1142,277 @@ unsafe extern "win64" fn copy_ticket(to: *mut u32, from: *const u32) {
 
 unsafe extern "win64" fn drop_ticket(_ticket: *mut u32) {}
 
-fn ask(request: Request) {
+/// richard glutes': the menu's items made of natives on the player's ped or the world, by their hashes in
+/// ScriptHook VI's NativeDB (CC BY 4.0, build 1.0.2.1). Which native each item takes,
+/// and that it is given again while on, follows that project's trainer feature list (its docs/TRAINER.md and
+/// samples/trainer: "Hold::Interval" or "Hold::Frame"); the code is ours. Most of those names are the database's
+/// "guide" names, not checked against the executable: each item is to be tried in the world before it is relied on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Arg {
+    /// The player's ped (PLAYER_PED_ID): its reference's two slots.
+    Me,
+    /// A number as it is.
+    U(u64),
+    /// A float (its bits in the slot's low half).
+    F(f32),
+    /// The first result slot of the call before it in the same list.
+    Ret,
+}
+
+/// Natives called in turn: each with its arguments.
+type Calls = &'static [(u64, &'static [Arg])];
+
+struct Held {
+    /// The menu item.
+    id: &'static str,
+    /// Given while on: every so many of the title's updates (1: every one, for the "this frame" natives).
+    every: u64,
+    on: Calls,
+    /// Given once when turned off.
+    off: Calls,
+}
+
+impl Held {
+    fn natives(&self) -> impl Iterator<Item = u64> + '_ {
+        self.on.iter().chain(self.off).map(|&(hash, _)| hash).chain(std::iter::once(PLAYER_PED_ID))
+    }
+}
+
+const SET_ENTITY_VISIBLE: u64 = 0x37B2_7ED0_E86B_4B03;
+const SET_PED_CAN_RAGDOLL: u64 = 0xA95A_B1D5_4ED7_C88F;
+const GET_PED_MAX_STAMINA: u64 = 0x49EC_11AA_34BD_501D;
+const RESTORE_PED_STAMINA: u64 = 0x7640_5DE0_98A9_7F2F;
+const SET_PED_MOVE_RATE_OVERRIDE: u64 = 0x5AF5_C62E_F7A4_07F0;
+const SET_PED_INFINITE_AMMO_CLIP: u64 = 0x4943_58BE_0455_E1F9;
+const SET_GRAVITY_LEVEL: u64 = 0x469B_4D71_49A5_CD26;
+const SET_VEHICLE_DENSITY_THIS_FRAME: u64 = 0x03D8_4ECC_9F9C_8B14;
+const SET_RANDOM_VEHICLE_DENSITY_THIS_FRAME: u64 = 0x6F1E_15F3_E06E_2BBB;
+const SET_PARKED_VEHICLE_DENSITY_THIS_FRAME: u64 = 0xC729_E2B5_0120_5689;
+const SET_PED_DENSITY_THIS_FRAME: u64 = 0x20E1_0293_D13A_DD21;
+const SET_SCENARIO_PED_DENSITY_THIS_FRAME: u64 = 0x5E3F_C767_85AA_9EBC;
+const SET_AMBIENT_PED_DENSITY_THIS_FRAME: u64 = 0x1DF5_91DA_54F2_AAC0;
+const SET_CREATE_RANDOM_COPS: u64 = 0xFDB2_AC92_EFD1_974D;
+
+const HELD: [Held; 9] = [
+    // SET_ENTITY_VISIBLE(ped, visible).
+    Held { id: "player.invisible", every: 30, on: &[(SET_ENTITY_VISIBLE, &[Arg::Me, Arg::U(0)])], off: &[(SET_ENTITY_VISIBLE, &[Arg::Me, Arg::U(1)])] },
+    // SET_PED_CAN_RAGDOLL(ped, can).
+    Held { id: "player.no_ragdoll", every: 30, on: &[(SET_PED_CAN_RAGDOLL, &[Arg::Me, Arg::U(0)])], off: &[(SET_PED_CAN_RAGDOLL, &[Arg::Me, Arg::U(1)])] },
+    // _RESTORE_PED_STAMINA(ped, _GET_PED_MAX_STAMINA(ped)).
+    Held {
+        id: "player.stamina",
+        every: 15,
+        on: &[(GET_PED_MAX_STAMINA, &[Arg::Me]), (RESTORE_PED_STAMINA, &[Arg::Me, Arg::Ret])],
+        off: &[],
+    },
+    // SET_PED_MOVE_RATE_OVERRIDE(ped, rate): the database has no run multiplier for the player (the trainer's
+    // "Hold move rate", given every frame).
+    Held {
+        id: "player.fast_run",
+        every: 1,
+        on: &[(SET_PED_MOVE_RATE_OVERRIDE, &[Arg::Me, Arg::F(1.5)])],
+        off: &[(SET_PED_MOVE_RATE_OVERRIDE, &[Arg::Me, Arg::F(1.0)])],
+    },
+    // SET_PED_INFINITE_AMMO_CLIP(ped, on).
+    Held {
+        id: "weapons.no_reload",
+        every: 30,
+        on: &[(SET_PED_INFINITE_AMMO_CLIP, &[Arg::Me, Arg::U(1)])],
+        off: &[(SET_PED_INFINITE_AMMO_CLIP, &[Arg::Me, Arg::U(0)])],
+    },
+    // SET_GRAVITY_LEVEL(level): 0 normal, 1 low (the trainer's list: normal, low, very low, none).
+    Held { id: "world.moon_gravity", every: 60, on: &[(SET_GRAVITY_LEVEL, &[Arg::U(1)])], off: &[(SET_GRAVITY_LEVEL, &[Arg::U(0)])] },
+    // The vehicle densities at 0, every frame (the natives hold for one frame).
+    Held {
+        id: "world.no_traffic",
+        every: 1,
+        on: &[
+            (SET_VEHICLE_DENSITY_THIS_FRAME, &[Arg::F(0.0)]),
+            (SET_RANDOM_VEHICLE_DENSITY_THIS_FRAME, &[Arg::F(0.0)]),
+            (SET_PARKED_VEHICLE_DENSITY_THIS_FRAME, &[Arg::F(0.0)]),
+        ],
+        off: &[],
+    },
+    // The pedestrian densities at 0, every frame.
+    Held {
+        id: "world.no_peds",
+        every: 1,
+        on: &[
+            (SET_PED_DENSITY_THIS_FRAME, &[Arg::F(0.0)]),
+            (SET_SCENARIO_PED_DENSITY_THIS_FRAME, &[Arg::F(0.0)]),
+            (SET_AMBIENT_PED_DENSITY_THIS_FRAME, &[Arg::F(0.0)]),
+        ],
+        off: &[],
+    },
+    // SET_CREATE_RANDOM_COPS(on).
+    Held { id: "world.no_police", every: 60, on: &[(SET_CREATE_RANDOM_COPS, &[Arg::U(0)])], off: &[(SET_CREATE_RANDOM_COPS, &[Arg::U(1)])] },
+];
+
+fn held_index(id: &str) -> Option<usize> {
+    HELD.iter().position(|h| h.id == id)
+}
+
+/// Whether held item `index` is on and due to be given again at update `frame`.
+fn held_due(index: usize, frame: u64) -> bool {
+    HELD_ON[index].load(Ordering::Relaxed) && frame >= HELD_AT[index].load(Ordering::Relaxed) + HELD[index].every
+}
+
+/// The menu's money items and the dollars each adds.
+fn money(id: &str) -> Option<i64> {
+    match id {
+        "player.money_1k" => Some(1_000),
+        "player.money_10k" => Some(10_000),
+        "player.money_100k" => Some(100_000),
+        _ => None,
+    }
+}
+
+/// richard glutes': the player's bank balance. No native for it is known (ScriptHook VI's TRAINER.md:
+/// SET_PED_MONEY is a ped's loot), so it is found in memory, as found by hand on 2026-12-02 (a value scan with
+/// transfers; writing it changed the balance the bank app shows and transfers went on from it): one entry of a
+/// table of 0x48-byte records, each [vtable of the title][..][..][value u64][0x8000_0000_0000_0000][key u64]...;
+/// the balance's key is 0x25F6_5A61_5C7B_9767 and its vtable the title's at RVA 0x0639_68E0 (this executable).
+mod bank {
+    use super::mem;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const KEY: u64 = 0x25F6_5A61_5C7B_9767;
+    const FLAG: u64 = 0x8000_0000_0000_0000;
+    const VTABLE_RVA: usize = 0x0639_68E0;
+    /// The value's offset from the record's vtable.
+    const VALUE_AT: usize = 0x18;
+
+    static AT: AtomicUsize = AtomicUsize::new(0);
+
+    /// The most the balance is set to (`LEONIDA_MONEY_MAX`, default 14 000: richard glutes' account had a limit of
+    /// about 15 000).
+    pub fn most() -> i64 {
+        std::env::var("LEONIDA_MONEY_MAX").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(14_000)
+    }
+
+    /// Whether the balance's record is at `value_at` (the value's address).
+    pub fn is_record(base: usize, value_at: usize) -> bool {
+        let Some(head) = value_at.checked_sub(VALUE_AT) else { return false };
+        mem::read_u64(head) == Some((base + VTABLE_RVA) as u64)
+            && mem::read_u64(value_at + 8) == Some(FLAG)
+            && mem::read_u64(value_at + 16) == Some(KEY)
+    }
+
+    /// The value's address, when found before and still the record.
+    pub fn known(base: usize) -> Option<usize> {
+        let at = AT.load(Ordering::Relaxed);
+        (at != 0 && is_record(base, at)).then_some(at)
+    }
+
+    pub fn forget() {
+        AT.store(0, Ordering::Relaxed);
+    }
+
+    unsafe extern "system" {
+        fn VirtualQuery(address: usize, info: *mut Info, length: usize) -> usize;
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Info {
+        base: usize,
+        allocation_base: usize,
+        allocation_protect: u32,
+        partition: u16,
+        size: usize,
+        state: u32,
+        protect: u32,
+        kind: u32,
+    }
+
+    const MEM_COMMIT: u32 = 0x1000;
+    const PAGE_READWRITE: u32 = 0x04;
+
+    /// Looks through the process's committed read-write memory (plain pages only: no guard, no-cache or
+    /// write-combined ones) for the record; the value's address. Seconds: done on a thread of its own.
+    pub fn find(base: usize) -> Option<usize> {
+        let started = std::time::Instant::now();
+        let mut needle = [0u8; 16];
+        needle[..8].copy_from_slice(&FLAG.to_le_bytes());
+        needle[8..].copy_from_slice(&KEY.to_le_bytes());
+        let finder = memchr::memmem::Finder::new(&needle);
+        const CHUNK: usize = 16 << 20;
+        let mut buf = vec![0u8; CHUNK + 16];
+        let (mut at, mut looked) = (0usize, 0usize);
+        let mut info = Info::default();
+        // SAFETY: VirtualQuery of the own process into a structure of its size.
+        while unsafe { VirtualQuery(at, &mut info, std::mem::size_of::<Info>()) } != 0 {
+            let next = info.base.saturating_add(info.size);
+            if info.state == MEM_COMMIT && info.protect == PAGE_READWRITE {
+                let mut off = 0;
+                while off < info.size {
+                    let len = (info.size - off).min(CHUNK + 16);
+                    let Some(chunk) = buf.get_mut(..len) else { break };
+                    if mem::read(info.base + off, chunk) {
+                        looked += len;
+                        for hit in finder.find_iter(chunk) {
+                            let Some(value_at) = (info.base + off + hit).checked_sub(8) else { continue };
+                            if value_at.is_multiple_of(8) && is_record(base, value_at) {
+                                AT.store(value_at, Ordering::Relaxed);
+                                super::log(&format!(
+                                    "bank balance's record found at {value_at:#x} in {:.1} s ({} MiB looked at)",
+                                    started.elapsed().as_secs_f32(),
+                                    looked >> 20
+                                ));
+                                return Some(value_at);
+                            }
+                        }
+                    }
+                    off += CHUNK;
+                }
+            }
+            if next <= at || next >= 1 << 47 {
+                break;
+            }
+            at = next;
+        }
+        super::log(&format!("bank balance's record not found ({} MiB looked at in {:.1} s)", looked >> 20, started.elapsed().as_secs_f32()));
+        None
+    }
+}
+
+impl Game {
+    /// Calls `held`'s natives for on or off, on the title's thread.
+    ///
+    /// # Safety
+    /// On the title's thread, from the deferred call.
+    unsafe fn held(&self, held: &Held, on: bool) -> Result<(), String> {
+        let calls = if on { held.on } else { held.off };
+        let needs_me = calls.iter().any(|(_, args)| args.contains(&Arg::Me));
+        let me = if needs_me {
+            // SAFETY: forwarded from this function's contract; PLAYER_PED_ID takes no arguments.
+            let me = unsafe { self.native(PLAYER_PED_ID, &[]) }?;
+            if me[0] == 0 {
+                return Err("no player reference".into());
+            }
+            [me[0], me[1]]
+        } else {
+            [0, 0]
+        };
+        let mut last = [0u64; 4];
+        for &(hash, args) in calls {
+            let mut slots = Vec::with_capacity(args.len() + 1);
+            for arg in args {
+                match *arg {
+                    Arg::Me => slots.extend(me),
+                    Arg::U(v) => slots.push(v),
+                    Arg::F(v) => slots.push(u64::from(v.to_bits())),
+                    Arg::Ret => slots.push(last[0]),
+                }
+            }
+            // SAFETY: forwarded from this function's contract; each native with the slots its entry gives.
+            last = unsafe { self.native(hash, &slots) }?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn ask(request: Request) {
     QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push_back(request);
 }
 
@@ -1034,7 +1472,22 @@ fn available(id: &str) -> Option<Result<(), String>> {
                 .ok_or_else(|| "Not in this executable: the title's natives for it were not found.".to_owned())
         }),
         id if SPAWNS.contains(&id) => game.ready(CHEAT_SITES, true),
+        id if held_index(id).is_some() => {
+            let held = &HELD[held_index(id).unwrap_or(0)];
+            game.ready(&[], true).and_then(|()| {
+                held.natives()
+                    .all(|hash| game.natives.find(hash).is_some())
+                    .then_some(())
+                    .ok_or_else(|| "Not in this executable: the title's natives for it were not found.".to_owned())
+            })
+        }
+        id if money(id).is_some() => game.ready(&[], true),
+        id if id == body_shape::TOGGLE || body_shape::flag(id).is_some() || body_shape::index(id).is_some() => {
+            game.ready(&[], false)
+        }
+        body_shape::REFRESH => game.ready(&[], true),
         "player.wanted" | "player.clear_wanted" | "player.never_wanted" => game.ready(WANTED_SITES, true),
+        "player.size" | "player.height" => game.ready(&[], true),
         "time.hour" | "time.forward" | "time.back" | "time.system" => game.ready(CLOCK_SITES, false),
         "time.paused" => game.ready(PAUSE_SITES, false),
         "weather.type" | "weather.freeze" => game.ready(WEATHER_SITES, false).and_then(|()| {
@@ -1054,6 +1507,14 @@ fn value(id: &str) -> Option<Value> {
         }
         "player.never_wanted" => Value::Bool(NEVER_WANTED.load(Ordering::Relaxed)),
         "player.god" => Value::Bool(GOD.load(Ordering::Relaxed)),
+        "player.size" => Value::Number(f64::from(f32::from_bits(PLAYER_SIZE.load(Ordering::Relaxed)))),
+        "player.height" => Value::Number(f64::from(f32::from_bits(PLAYER_HEIGHT.load(Ordering::Relaxed)))),
+        id if held_index(id).is_some() => Value::Bool(HELD_ON[held_index(id).unwrap_or(0)].load(Ordering::Relaxed)),
+        id if id == body_shape::TOGGLE => Value::Bool(body_shape::on()),
+        id if body_shape::flag(id).is_some() => Value::Bool(body_shape::flag(id).unwrap_or(false)),
+        id if body_shape::index(id).is_some() => {
+            Value::Number(f64::from(body_shape::target(body_shape::index(id).unwrap_or(0))))
+        }
         "time.hour" => Value::Number(f64::from(game.clock().map_or(0, |(hour, _, _)| hour))),
         "time.paused" => {
             let paused = game.at(Site::ClockPaused).and_then(|at| mem::read_vec(at, 1));
@@ -1079,6 +1540,17 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
         Ok(Some(line))
     };
     Some(match (id, value) {
+        ("player.size" | "player.height", Value::Number(v)) => {
+            let v = (((v / 0.05).round() * 0.05) as f32).clamp(0.2, 4.0);
+            let to = if id == "player.size" { &PLAYER_SIZE } else { &PLAYER_HEIGHT };
+            to.store(v.to_bits(), Ordering::Relaxed);
+            SCALE_LOGGED.store(0, Ordering::Relaxed);
+            Ok(Some(format!("Player {} {v:.2} (1 is the game's).", if id == "player.size" { "size" } else { "height" })))
+        }
+        (body_shape::REFRESH, _) => asked(
+            body_shape::refresh_request(),
+            "Asked for the characters to be made again with the current shape.".into(),
+        ),
         ("player.heal", _) => asked(
             Request::Cheat(CHEAT_HEALTH),
             "Asked the title for its own health cheat.".into(),
@@ -1104,6 +1576,66 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
                 Request::God(on),
                 if on { "God mode: the title is asked to make the player invincible." } else { "God mode off." }.into(),
             )
+        }
+        (id, Value::Bool(on)) if id == body_shape::TOGGLE => {
+            body_shape::set_on(on);
+            Ok(Some(
+                if on {
+                    "Body shapes on: women built from now on take the values below (drive away and back to rebuild Lucia)."
+                } else {
+                    "Body shapes off: the game's own shapes are written back (for women built from now on)."
+                }
+                .into(),
+            ))
+        }
+        (id, Value::Bool(on)) if body_shape::flag(id).is_some() => {
+            body_shape::set_flag(id, on);
+            if id == body_shape::EXACT {
+                return Some(Ok(Some(
+                    if on { "Exact values: height, projection and width are the breast's scale as set." } else { "Multipliers." }
+                        .into(),
+                )));
+            }
+            let who = match id {
+                body_shape::STORY => "Second skeleton",
+                body_shape::PEDS => "Main skeleton",
+                body_shape::AUTO => "Rebuild on change",
+                body_shape::WITH_PLAYER => "Rebuild the player",
+                _ => "Rebuild the other story character",
+            };
+            Ok(Some(format!("{who} {}.", if on { "on" } else { "off" })))
+        }
+        (id, Value::Number(v)) if body_shape::index(id).is_some() => {
+            let i = body_shape::index(id).unwrap_or(0);
+            let step = f64::from(body_shape::step(i));
+            let v = ((v / step).round() * step) as f32;
+            body_shape::set_target(i, v);
+            Ok(Some(format!(
+                "Set to {v:.1}{}.",
+                if body_shape::on() { if body_shape::auto() { " (characters rebuilt in a moment)" } else { " (shows on women built from now on)" } } else { " (turn Body shapes on to apply)" }
+            )))
+        }
+        (id, _) if money(id).is_some() => {
+            let add = money(id).unwrap_or(0);
+            let base = game.base;
+            if let Some(at) = bank::known(base) {
+                return Some(asked(Request::Money { at, add }, format!("Asked for ${add} more in the bank.")));
+            }
+            // Looked for on a thread of its own (seconds), then asked of the title's thread.
+            let spawned = std::thread::Builder::new().name("leonida-bank".into()).spawn(move || match bank::find(base) {
+                Some(at) => ask(Request::Money { at, add }),
+                None => log("the bank balance's record was not found in memory"),
+            });
+            match spawned {
+                Ok(_) => Ok(Some(format!("Looking for the bank balance (a few seconds), then ${add} more."))),
+                Err(why) => Err(format!("could not look for the balance: {why}")),
+            }
+        }
+        (id, Value::Bool(on)) if held_index(id).is_some() => {
+            let index = held_index(id).unwrap_or(0);
+            // Shown at once; kept up on the title's thread while on.
+            HELD_ON[index].store(on, Ordering::Relaxed);
+            asked(Request::Held { index, on }, format!("{}: {}.", HELD[index].id, if on { "on" } else { "off" }))
         }
         ("player.never_wanted", Value::Bool(on)) => {
             NEVER_WANTED.store(on, Ordering::Relaxed);
@@ -1182,6 +1714,9 @@ pub unsafe fn install(base: usize, info: &leonida_pe::ImageInfo) -> Option<Sites
     let (sites, hooked) = unsafe { places::install(base, info, frame_hook as extern "win64" fn() as usize) };
     let found = sites.clone();
     start(base, info, sites, hooked);
+    body_shape::start_default();
+    body_trace::set_image(base, info.size_of_image as usize);
+    body_trace::start();
     Some(found)
 }
 

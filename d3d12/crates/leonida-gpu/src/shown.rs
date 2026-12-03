@@ -211,7 +211,56 @@ type PresentFn = unsafe extern "system" fn(*mut core::ffi::c_void, u32, u32) -> 
 type Present1Fn =
     unsafe extern "system" fn(*mut core::ffi::c_void, u32, u32, *const DXGI_PRESENT_PARAMETERS) -> HRESULT;
 
+/// richard glutes': when the native swap chain's presents come, frames made by frame generation
+/// too, whatever the buffer's format (the copies above need 8-bit colour; this run's is 10-bit).
+/// Every 5 s a line: presents a second, the gaps between them (median, 10th and 90th percentile,
+/// longest), how many came within 4 ms of the one before (bunched: shown for less than a refresh)
+/// and the sync intervals asked. What the screen can show of generated frames depends on those gaps.
+fn time_present(sync: u32) {
+    struct Times {
+        began: Option<std::time::Instant>,
+        last: Option<std::time::Instant>,
+        gaps_us: Vec<u64>,
+        syncs: [u64; 2],
+    }
+    static TIMES: Mutex<Times> = Mutex::new(Times { began: None, last: None, gaps_us: Vec::new(), syncs: [0; 2] });
+    let now = std::time::Instant::now();
+    let mut t = TIMES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(last) = t.last {
+        let gap = now.duration_since(last).as_micros() as u64;
+        t.gaps_us.push(gap);
+    }
+    t.last = Some(now);
+    t.syncs[usize::from(sync != 0)] += 1;
+    let began = *t.began.get_or_insert(now);
+    let span = now.duration_since(began).as_secs_f64();
+    if span < 5.0 || t.gaps_us.is_empty() {
+        return;
+    }
+    let mut gaps = std::mem::take(&mut t.gaps_us);
+    let syncs = std::mem::take(&mut t.syncs);
+    t.began = Some(now);
+    drop(t);
+    gaps.sort_unstable();
+    let at = |q: f64| gaps[((gaps.len() - 1) as f64 * q) as usize] as f64 / 1e3;
+    let bunched = gaps.iter().filter(|&&g| g < 4_000).count();
+    let long = gaps.iter().filter(|&&g| g > 40_000).count();
+    tracing::info!(
+        "shown frames: {:.1} native presents a second over {span:.1} s; gaps median {:.1} ms, p10 {:.1}, p90 {:.1}, longest {:.1}; {bunched} within 4 ms of the one before, {long} over 40 ms; sync interval 0 in {}, more in {}",
+        gaps.len() as f64 / span,
+        at(0.5),
+        at(0.1),
+        at(0.9),
+        at(1.0),
+        syncs[0],
+        syncs[1],
+    );
+}
+
 unsafe extern "system" fn present(this: *mut core::ffi::c_void, sync: u32, flags: u32) -> HRESULT {
+    if flags & DXGI_PRESENT_TEST.0 == 0 {
+        time_present(sync);
+    }
     copy_shown(this, flags);
     let Some((original, _)) = originals(this) else { return HRESULT(0x8000_4005_u32 as i32) };
     // SAFETY: the function the table held before ours, called as it would have been.
@@ -227,6 +276,9 @@ unsafe extern "system" fn present1(
     flags: u32,
     params: *const DXGI_PRESENT_PARAMETERS,
 ) -> HRESULT {
+    if flags & DXGI_PRESENT_TEST.0 == 0 {
+        time_present(sync);
+    }
     copy_shown(this, flags);
     let Some((_, original)) = originals(this).filter(|o| o.1 != 0) else { return HRESULT(0x8000_4005_u32 as i32) };
     // SAFETY: as [`present`].

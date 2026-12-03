@@ -629,6 +629,7 @@ fn init(device: &ID3D12Device) -> anyhow::Result<Fg> {
         anyhow::bail!("DLSS-G is not supported here: {supported}");
     }
     s.resolve_feature_functions()?;
+    unfocused::keep();
     let limit = limit_us();
     let reflex = sl::ReflexOptions {
         mode: if reflex_on() { sl::ReflexMode::eLowLatency } else { sl::ReflexMode::eOff },
@@ -1828,3 +1829,116 @@ pub(crate) fn inputs_for_present() -> Option<Inputs> {
     })
 }
 
+/// richard glutes', after VictorEZ's `VICTORY_FRAMEGEN_UNFOCUSED` (victory-gpu streamline.rs, by
+/// understanding): `LEONIDA_FRAMEGEN_UNFOCUSED=1` keeps DLSS Frame Generation running while the game's
+/// window is not the one in front (the game on one monitor, typing on another).
+///
+/// Streamline turns it off by itself then (sl.dlss_g.dll: "DLSS-G disabled: window not focused",
+/// 2026-12-02 play-1202-213920: presents fell from about 50 to 20 a second for those 20 s), with no
+/// option against it. It learns which window is in front through the imports of its own
+/// sl.common.dll and sl.pcl.dll: those two imports, and only theirs, are pointed at [`front`], which
+/// answers with our window while another program's is in front. Nothing outside this process changes.
+mod unfocused {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, IsWindow};
+
+    /// Our window, as last seen in front.
+    static OURS: AtomicUsize = AtomicUsize::new(0);
+
+    fn asked() -> bool {
+        std::env::var_os("LEONIDA_FRAMEGEN_UNFOCUSED").is_some_and(|v| v == "1")
+    }
+
+    /// The window in front, as Streamline's libraries are told: ours while another program's is.
+    extern "system" fn front() -> HWND {
+        // SAFETY: plain queries.
+        unsafe {
+            let real = GetForegroundWindow();
+            let mut process = 0;
+            GetWindowThreadProcessId(real, &mut process);
+            if process == GetCurrentProcessId() {
+                OURS.store(real as usize, Relaxed);
+                return real;
+            }
+            let ours = OURS.load(Relaxed) as HWND;
+            if ours.is_null() || IsWindow(ours) == 0 { real } else { ours }
+        }
+    }
+
+    /// Points the two libraries' imports of `GetForegroundWindow` at [`front`], once each.
+    pub(super) fn keep() {
+        if !asked() {
+            return;
+        }
+        static DONE: std::sync::Once = std::sync::Once::new();
+        DONE.call_once(|| {
+            for module in ["sl.common.dll", "sl.pcl.dll"] {
+                let wide: Vec<u16> = module.encode_utf16().chain([0]).collect();
+                // SAFETY: a plain query; the module stays loaded with Streamline.
+                let base = unsafe { GetModuleHandleW(wide.as_ptr()) };
+                if base.is_null() {
+                    tracing::warn!(module, "LEONIDA_FRAMEGEN_UNFOCUSED: not loaded; frame generation may stop while unfocused");
+                    continue;
+                }
+                // SAFETY: a module mapped by the loader, its headers and import table readable.
+                match unsafe { point_import(base.cast(), "user32.dll", "GetForegroundWindow", front as *const () as usize) } {
+                    true => tracing::info!(module, "LEONIDA_FRAMEGEN_UNFOCUSED: frame generation runs while our window is not in front"),
+                    false => tracing::warn!(module, "LEONIDA_FRAMEGEN_UNFOCUSED: no import of GetForegroundWindow found"),
+                }
+            }
+        });
+    }
+
+    /// Writes `to` into module `base`'s import slot for `dll`!`name`; whether there was one.
+    ///
+    /// # Safety
+    /// `base` is a mapped 64-bit image.
+    unsafe fn point_import(base: *const u8, dll: &str, name: &str, to: usize) -> bool {
+        unsafe {
+            let at = |offset: usize| base.add(offset);
+            let u32_at = |offset: usize| at(offset).cast::<u32>().read_unaligned() as usize;
+            let c_str = |offset: usize| std::ffi::CStr::from_ptr(at(offset).cast()).to_bytes();
+            let nt = u32_at(0x3c);
+            // Optional header at +24; its data directories at +112; imports are the second.
+            let imports = u32_at(nt + 24 + 112 + 8);
+            if imports == 0 {
+                return false;
+            }
+            let mut found = false;
+            let mut descriptor = imports;
+            loop {
+                let (names, dll_name, slots) = (u32_at(descriptor), u32_at(descriptor + 12), u32_at(descriptor + 16));
+                if dll_name == 0 {
+                    break;
+                }
+                if c_str(dll_name).eq_ignore_ascii_case(dll.as_bytes()) {
+                    let names = if names != 0 { names } else { slots };
+                    let mut i = 0;
+                    loop {
+                        let thunk = at(names + i * 8).cast::<u64>().read_unaligned();
+                        if thunk == 0 {
+                            break;
+                        }
+                        // (An import by ordinal has the top bit set.)
+                        if thunk >> 63 == 0 && c_str(thunk as usize + 2) == name.as_bytes() {
+                            let slot = at(slots + i * 8).cast_mut().cast::<usize>();
+                            let mut old = 0;
+                            if VirtualProtect(slot.cast(), 8, PAGE_READWRITE, &mut old) != 0 {
+                                slot.write_volatile(to);
+                                VirtualProtect(slot.cast(), 8, old, &mut old);
+                                found = true;
+                            }
+                        }
+                        i += 1;
+                    }
+                }
+                descriptor += 20;
+            }
+            found
+        }
+    }
+}

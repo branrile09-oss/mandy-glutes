@@ -34,6 +34,9 @@ use windows::core::Interface;
 type Result = c_int;
 const SUCCESS: Result = 1;
 const FEATURE_SUPER_SAMPLING: c_int = 1;
+/// DLSS neural rendering ("DLSS 5"): NGX feature 18, `nvngx_dlssnr.dll` (as the open OptiScaler DLSS-NR fork
+/// creates it). richard glutes', behind `LEONIDA_DLSS_NR=1`.
+const FEATURE_NEURAL_RENDERING: c_int = 18;
 const ENGINE_CUSTOM: c_int = 0;
 const VERSION_API: c_int = 0x15;
 
@@ -118,6 +121,24 @@ struct Feature {
 struct Dlss {
     params: *mut c_void,
     feature: Option<Feature>,
+    /// Neural rendering over the upscale's output (`LEONIDA_DLSS_NR=1`); `nr_failed` once it could not be made.
+    nr: Option<Nr>,
+    nr_failed: bool,
+}
+
+/// The neural rendering feature, its own parameters, and the texture it writes (copied over the output after).
+struct Nr {
+    params: *mut c_void,
+    handle: *mut c_void,
+    size: [u32; 2],
+    format: i32,
+    scratch: ID3D12Resource,
+    /// Evaluations wait one upscale after creation (the creation has to reach the card first).
+    ready: bool,
+}
+
+fn nr_on() -> bool {
+    env_flag("LEONIDA_DLSS_NR") == Some(true)
 }
 
 // SAFETY: the SDK's objects are used under the mutex only.
@@ -147,9 +168,11 @@ fn init(device: &ID3D12Device) -> Option<Dlss> {
     let _ = std::fs::create_dir_all(&data);
     let dir_w = wide(dir.as_os_str());
     let data_w = wide(data.as_os_str());
-    let paths = [dir_w.as_ptr()];
+    // richard glutes': `LEONIDA_DLSS_NR_DIR`, where `nvngx_dlssnr.dll` is (kept out of the repository).
+    let nr_dir_w = std::env::var_os("LEONIDA_DLSS_NR_DIR").map(|d| wide(&d));
+    let paths: Vec<*const u16> = std::iter::once(dir_w.as_ptr()).chain(nr_dir_w.as_ref().map(|w| w.as_ptr())).collect();
     let info = CommonInfo {
-        paths: PathList { path: paths.as_ptr(), length: 1 },
+        paths: PathList { path: paths.as_ptr(), length: paths.len() as c_uint },
         internal: std::ptr::null(),
         logging: Logging { callback: std::ptr::null(), minimum: 0, disable_other_sinks: false },
     };
@@ -209,7 +232,7 @@ fn init(device: &ID3D12Device) -> Option<Dlss> {
         return None;
     }
     tracing::info!(dir = %dir.display(), "DLSS: started; the title's upscale is DLSS (LEONIDA_UPSCALE=dlss)");
-    Some(Dlss { params, feature: None })
+    Some(Dlss { params, feature: None, nr: None, nr_failed: false })
 }
 
 /// Records DLSS over `inputs` into `list`; false if it could not (the caller
@@ -232,7 +255,16 @@ pub(crate) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, in
     let (in_w, in_h) = (colour.Width as u32, colour.Height);
     let hdr = env_flag("LEONIDA_DLSS_HDR").unwrap_or(matches!(colour.Format.0, 2 | 10 | 26 | 24 | 9));
     let inverted = env_flag("LEONIDA_DLSS_DEPTH_INVERTED").unwrap_or(inputs.near > inputs.far);
-    let mut flags = FLAG_MV_LOW_RES | FLAG_MV_JITTERED;
+    // richard glutes': `LEONIDA_DLSS_MV_JITTERED=0` tells DLSS the motion vectors do not carry the
+    // camera's jitter, as VictorEZ does (its Streamline constants take `motionVectorsJittered` from the
+    // title's upscale flags, which have no jitter cancellation: 0x0 in the upscale probe). Told they
+    // carry it, DLSS takes each frame's jitter out of vectors that never had it: the picture moves by
+    // the jitter from one frame to the next whatever its sign (a camera shake, 2026-12-02). Unset or 1:
+    // carried, as before.
+    let mut flags = FLAG_MV_LOW_RES;
+    if env_flag("LEONIDA_DLSS_MV_JITTERED").unwrap_or(true) {
+        flags |= FLAG_MV_JITTERED;
+    }
     if hdr {
         flags |= FLAG_HDR;
     }
@@ -308,7 +340,10 @@ pub(crate) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, in
     }
     let Some(feature) = dlss.feature.as_ref() else { return false };
     let mv = env_f("LEONIDA_DLSS_MV_SIGN", 1.0);
+    // richard glutes': `LEONIDA_DLSS_JITTER_SIGN_X` and `_Y` each axis's sign on its own (default: the
+    // sign of both). With -1 for both the camera shook less than with +1, and still some (2026-12-02).
     let jit = env_f("LEONIDA_DLSS_JITTER_SIGN", 1.0);
+    let (jit_x, jit_y) = (env_f("LEONIDA_DLSS_JITTER_SIGN_X", jit), env_f("LEONIDA_DLSS_JITTER_SIGN_Y", jit));
     let raw = |r: Option<&ID3D12Resource>| r.map_or(std::ptr::null_mut(), |r| r.as_raw());
     let scale = |s: f32| if s == 0.0 { 1.0 } else { s };
     // SAFETY: live parameters, resources and feature; an open list.
@@ -318,8 +353,8 @@ pub(crate) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, in
         NVSDK_NGX_Parameter_SetD3d12Resource(p, name!("Depth"), raw(inputs.depth));
         NVSDK_NGX_Parameter_SetD3d12Resource(p, name!("MotionVectors"), raw(inputs.motion));
         NVSDK_NGX_Parameter_SetD3d12Resource(p, name!("ExposureTexture"), raw(inputs.exposure));
-        NVSDK_NGX_Parameter_SetF(p, name!("Jitter.Offset.X"), jit * inputs.jitter[0]);
-        NVSDK_NGX_Parameter_SetF(p, name!("Jitter.Offset.Y"), jit * inputs.jitter[1]);
+        NVSDK_NGX_Parameter_SetF(p, name!("Jitter.Offset.X"), jit_x * inputs.jitter[0]);
+        NVSDK_NGX_Parameter_SetF(p, name!("Jitter.Offset.Y"), jit_y * inputs.jitter[1]);
         NVSDK_NGX_Parameter_SetF(p, name!("MV.Scale.X"), mv * scale(inputs.motion_scale[0]));
         NVSDK_NGX_Parameter_SetF(p, name!("MV.Scale.Y"), mv * scale(inputs.motion_scale[1]));
         NVSDK_NGX_Parameter_SetI(p, name!("Reset"), inputs.reset as c_int);
@@ -335,12 +370,16 @@ pub(crate) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, in
         TOLD.call_once(|| tracing::warn!(result = format_args!("{r:#x}"), "DLSS: an evaluation failed; that upscale is a stretch"));
         return false;
     }
+    if nr_on() && !dlss.nr_failed {
+        let motion_scale = [mv * scale(inputs.motion_scale[0]), mv * scale(inputs.motion_scale[1])];
+        neural(device, list, dlss, inputs, [render[0].min(in_w), render[1].min(in_h)], motion_scale, inverted);
+    }
     // LOCAL (11/26): DLSS Frame Generation's inputs (`LEONIDA_FRAME_GEN`), in the state the
     // upscale read them in.
     if crate::fg::collecting() {
         crate::fg::tag(
             [render[0].min(in_w), render[1].min(in_h)],
-            [jit * inputs.jitter[0], jit * inputs.jitter[1]],
+            [jit_x * inputs.jitter[0], jit_y * inputs.jitter[1]],
             [mv * scale(inputs.motion_scale[0]), mv * scale(inputs.motion_scale[1])],
             inputs.near,
             inputs.far,
@@ -348,6 +387,188 @@ pub(crate) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, in
         );
     }
     true
+}
+
+/// richard glutes': DLSS neural rendering over the upscale just recorded. The output (unordered access, as the
+/// upscale left it) is read as the colour, the feature writes a texture of its own, and that is copied over the
+/// output, which is left in unordered access again. Any failure leaves the upscale as it is and turns this off.
+fn neural(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    dlss: &mut Dlss,
+    inputs: &Inputs<'_>,
+    render: [u32; 2],
+    motion_scale: [f32; 2],
+    inverted: bool,
+) {
+    let (Some(depth), Some(motion)) = (inputs.depth, inputs.motion) else { return };
+    // SAFETY: a live resource.
+    let out = unsafe { inputs.output.GetDesc() };
+    let size = [out.Width as u32, out.Height];
+    let intensity = env_f("LEONIDA_DLSS_NR_INTENSITY", 1.0);
+    let style = env_f("LEONIDA_DLSS_NR_STYLE", 0.0) as c_uint;
+    let preset = env_f("LEONIDA_DLSS_NR_PRESET", 0.0) as c_uint;
+    let tune = |p: *mut c_void| {
+        // SAFETY: live parameters.
+        unsafe {
+            NVSDK_NGX_Parameter_SetF(p, name!("DLSSNR.Intensity"), intensity);
+            NVSDK_NGX_Parameter_SetUI(p, name!("DLSSNR.Style"), style);
+            NVSDK_NGX_Parameter_SetF(p, name!("DLSSNR.LocalStructureStrength"), env_f("LEONIDA_DLSS_NR_STRUCTURE", 1.0));
+            NVSDK_NGX_Parameter_SetF(p, name!("DLSSNR.LocalToneStrength"), env_f("LEONIDA_DLSS_NR_TONE", 0.0));
+            NVSDK_NGX_Parameter_SetF(p, name!("DLSSNR.SkinStructureStrength"), env_f("LEONIDA_DLSS_NR_SKIN", -1.0));
+            NVSDK_NGX_Parameter_SetUI(p, name!("DLSSNR.UseAutoMask"), 1);
+        }
+    };
+    if dlss.nr.as_ref().is_some_and(|nr| nr.size != size || nr.format != out.Format.0) {
+        if let Some(old) = dlss.nr.take() {
+            // SAFETY: a handle the SDK made.
+            unsafe { NVSDK_NGX_D3D12_ReleaseFeature(old.handle) };
+        }
+    }
+    if dlss.nr.is_none() {
+        let mut params = std::ptr::null_mut();
+        // SAFETY: an out pointer.
+        let r = unsafe { NVSDK_NGX_D3D12_GetCapabilityParameters(&mut params) };
+        if r != SUCCESS || params.is_null() {
+            tracing::warn!(result = format_args!("{r:#x}"), "DLSS neural rendering: no parameters; off");
+            dlss.nr_failed = true;
+            return;
+        }
+        let scratch = {
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Alignment: 0,
+                MipLevels: 1,
+                DepthOrArraySize: 1,
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..out
+            };
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation of a texture.
+            let r = unsafe {
+                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut made)
+            };
+            match (r, made) {
+                (Ok(()), Some(t)) => t,
+                (r, _) => {
+                    tracing::warn!(error = ?r.err(), format = out.Format.0, "DLSS neural rendering: no texture to write; off");
+                    dlss.nr_failed = true;
+                    return;
+                }
+            }
+        };
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: live parameters; an open list.
+        let r = unsafe {
+            NVSDK_NGX_Parameter_SetUI(params, name!("DLSSNR.Enabled"), 1);
+            NVSDK_NGX_Parameter_SetUI(params, name!("DLSSNR.Width"), size[0]);
+            NVSDK_NGX_Parameter_SetUI(params, name!("DLSSNR.Height"), size[1]);
+            NVSDK_NGX_Parameter_SetUI(params, name!("CreationNodeMask"), 1);
+            NVSDK_NGX_Parameter_SetUI(params, name!("VisibilityNodeMask"), 1);
+            NVSDK_NGX_Parameter_SetUI(params, name!("DLSSNR.Hint.Render.Preset"), preset);
+            NVSDK_NGX_Parameter_SetUI(params, name!("DLSSNR.UICorrection"), 1);
+            for key in [name!("DLSSNR.ControlMask"), name!("DLSSNR.UI"), name!("DLSSNR.UIAlpha"), name!("DLSSNR.Backbuffer")] {
+                NVSDK_NGX_Parameter_SetD3d12Resource(params, key, std::ptr::null_mut());
+            }
+            tune(params);
+            NVSDK_NGX_D3D12_CreateFeature(list.as_raw(), FEATURE_NEURAL_RENDERING, params, &mut handle)
+        };
+        if r != SUCCESS || handle.is_null() {
+            tracing::warn!(
+                result = format_args!("{r:#x}"),
+                size = ?size,
+                "DLSS neural rendering: the feature was not made (is nvngx_dlssnr.dll in LEONIDA_DLSS_NR_DIR?); off"
+            );
+            dlss.nr_failed = true;
+            return;
+        }
+        tracing::info!(size = ?size, format = out.Format.0, intensity, style, preset, "DLSS neural rendering: feature made");
+        dlss.nr = Some(Nr { params, handle, size, format: out.Format.0, scratch, ready: false });
+        return;
+    }
+    let Some(nr) = dlss.nr.as_mut() else { return };
+    if !nr.ready {
+        nr.ready = true;
+        return;
+    }
+    let p = nr.params;
+    let host_t = crate::host::transition;
+    // SAFETY: live parameters, resources and feature; an open list.
+    let r = unsafe {
+        // What the upscale wrote, read as the colour.
+        list.ResourceBarrier(&[
+            D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                        pResource: std::mem::transmute_copy(inputs.output),
+                    }),
+                },
+            },
+            host_t(inputs.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+        ]);
+        NVSDK_NGX_Parameter_SetD3d12Resource(p, name!("DLSSNR.Color"), inputs.output.as_raw());
+        NVSDK_NGX_Parameter_SetD3d12Resource(p, name!("DLSSNR.Output"), nr.scratch.as_raw());
+        NVSDK_NGX_Parameter_SetD3d12Resource(p, name!("DLSSNR.Depth"), depth.as_raw());
+        NVSDK_NGX_Parameter_SetD3d12Resource(p, name!("DLSSNR.MVec"), motion.as_raw());
+        NVSDK_NGX_Parameter_SetUI(p, name!("DLSSNR.Enabled"), 1);
+        NVSDK_NGX_Parameter_SetUI(p, name!("DLSSNR.Width"), nr.size[0]);
+        NVSDK_NGX_Parameter_SetUI(p, name!("DLSSNR.Height"), nr.size[1]);
+        NVSDK_NGX_Parameter_SetUI(p, name!("DLSSNR.DepthInverted"), inverted as c_uint);
+        NVSDK_NGX_Parameter_SetUI(p, name!("DLSSNR.Reset"), inputs.reset as c_uint);
+        for (key, v) in [
+            (name!("DLSSNR.ColorSubrectBaseX"), 0),
+            (name!("DLSSNR.ColorSubrectBaseY"), 0),
+            (name!("DLSSNR.ColorSubrectWidth"), nr.size[0]),
+            (name!("DLSSNR.ColorSubrectHeight"), nr.size[1]),
+            (name!("DLSSNR.OutputSubrectBaseX"), 0),
+            (name!("DLSSNR.OutputSubrectBaseY"), 0),
+            (name!("DLSSNR.OutputSubrectWidth"), nr.size[0]),
+            (name!("DLSSNR.OutputSubrectHeight"), nr.size[1]),
+            (name!("DLSSNR.DepthSubrectBaseX"), 0),
+            (name!("DLSSNR.DepthSubrectBaseY"), 0),
+            (name!("DLSSNR.DepthSubrectWidth"), render[0]),
+            (name!("DLSSNR.DepthSubrectHeight"), render[1]),
+            (name!("DLSSNR.MVecSubrectBaseX"), 0),
+            (name!("DLSSNR.MVecSubrectBaseY"), 0),
+            (name!("DLSSNR.MVecSubrectWidth"), render[0]),
+            (name!("DLSSNR.MVecSubrectHeight"), render[1]),
+        ] {
+            NVSDK_NGX_Parameter_SetUI(p, key, v);
+        }
+        NVSDK_NGX_Parameter_SetF(p, name!("DLSSNR.MVecScaleX"), motion_scale[0]);
+        NVSDK_NGX_Parameter_SetF(p, name!("DLSSNR.MVecScaleY"), motion_scale[1]);
+        tune(p);
+        let r = NVSDK_NGX_D3D12_EvaluateFeature_C(list.as_raw(), nr.handle, p, std::ptr::null());
+        if r == SUCCESS {
+            list.ResourceBarrier(&[
+                host_t(&nr.scratch, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                host_t(inputs.output, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
+            list.CopyResource(inputs.output, &nr.scratch);
+            list.ResourceBarrier(&[
+                host_t(&nr.scratch, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                host_t(inputs.output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            ]);
+        } else {
+            list.ResourceBarrier(&[host_t(
+                inputs.output,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+        }
+        r
+    };
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if r != SUCCESS {
+        tracing::warn!(result = format_args!("{r:#x}"), "DLSS neural rendering: an evaluation failed; off");
+        dlss.nr_failed = true;
+    } else if n == 0 || n.is_power_of_two() && n >= 1024 {
+        tracing::info!(evaluations = n + 1, "DLSS neural rendering: running");
+    }
 }
 
 #[cfg(test)]

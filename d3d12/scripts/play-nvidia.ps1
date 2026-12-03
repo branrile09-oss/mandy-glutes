@@ -88,6 +88,7 @@ param(
     [string]$StreamlineDir,
     [switch]$NoPrecompile,
     [switch]$PrecompileAll,
+    [switch]$PrecompileMasked,
     [switch]$Log,
     [switch]$Capture,
     [hashtable]$More = @{},
@@ -912,6 +913,16 @@ if (-not $NoPrecompile) {
         }
         & $leonida @warmArgs | Where-Object { $_ -match 'pipelines known|^\d+ of |made in|pipeline library' } |
             ForEach-Object { Write-Host "  $_" }
+        # richard glutes': -PrecompileMasked also makes every known pipeline's twin for draws under the
+        # console's sample mask (leonida warm --masked), into the driver's cache: in play each is made on the
+        # thread recording its first such draw. Hours the first time; only new ones after (warm-masked-done.txt).
+        if ($PrecompileMasked) {
+            Write-Host '  -PrecompileMasked: every pipeline''s twin under the sample mask, into the driver''s cache.'
+            $maskedArgs = @('warm', '--masked')
+            if ($gone.Count) { $maskedArgs += '--again' }
+            & $leonida @maskedArgs | Where-Object { $_ -match 'pipelines known|^\d+ of |made in' } |
+                ForEach-Object { Write-Host "  $_" }
+        }
         if ($dxNoted -and (Test-Path $pipelineDir)) {
             # Leonida: the files this precompile wrote, at their sizes now, and those noted before that it left
             # alone. A precompile with nothing to make writes few of them: with the note replaced by those, a

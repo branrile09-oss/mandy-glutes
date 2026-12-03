@@ -79,6 +79,10 @@ const ITEMS: &[Item] = &[
     Item { var: "LEONIDA_FPS_CAP", label: "FRAME RATE CAP", values: &[("", "GAME (60)"), ("30", "30"), ("60", "60"), ("120", "120"), ("0", "NONE")], live: true },
     Item { var: "LEONIDA_BVH_BUILDER", label: "RAY TRACING (REAL LIGHTING)", values: &[("", "OFF"), ("1", "ON")], live: false },
     Item { var: "LEONIDA_DLSS_PRESET", label: "DLSS MODEL", values: &[("", "DEFAULT (K)"), ("K", "K TRANSFORMER"), ("J", "J TRANSFORMER"), ("M", "M TRANSFORMER"), ("L", "L TRANSFORMER")], live: false },
+    // richard glutes': DLSS neural rendering ("DLSS 5") after the upscale, switched while playing. Needs
+    // LEONIDA_DLSS_NR_DIR (where nvngx_dlssnr.dll is) from the start.
+    Item { var: "LEONIDA_DLSS_NR", label: "DLSS 5 (NEURAL RENDERING)", values: &[("", "OFF"), ("1", "ON")], live: true },
+    Item { var: "LEONIDA_DLSS_NR_INTENSITY", label: "DLSS 5 STRENGTH", values: &[("", "1 (FULL)"), ("0.75", "0.75"), ("0.5", "0.5"), ("0.25", "0.25")], live: true },
     Item { var: "LEONIDA_DLSS_SHARPNESS", label: "DLSS SHARPNESS", values: &[("0", "0"), ("0.25", "0.25"), ("0.5", "0.5"), ("0.75", "0.75"), ("1", "1")], live: true },
     Item { var: "LEONIDA_MENU_SMOOTH_MOTION", label: "SMOOTH MOTION", values: &[("1", "ON"), ("0", "OFF")], live: false },
     Item { var: "LEONIDA_MENU_CONSOLE", label: "CONSOLE", values: &[("series-s", "SERIES S"), ("series-x", "SERIES X")], live: false },
